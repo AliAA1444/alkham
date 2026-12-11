@@ -4,6 +4,26 @@ All notable changes to `alkham` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Decision memory.** `/close` now asks the agent for one `alkham-records`
+  YAML block. On capture alkham turns it into decision notes (proposed /
+  accepted / rejected / superseded) and action notes (open / done / dropped)
+  under `<project>/decisions/`, each linked to its session.
+- An `accepted` decision must quote the user's own words from that session;
+  otherwise it is stored as `proposed`.
+- `<project>-BRIEF.md`, linked first from the MOC, plus `alkham brief` for new
+  agent sessions (SessionStart hook / AGENTS.md).
+- `alkham recall` (Arabic-aware search by words or id) and
+  `alkham records scan` (reuse blocks and `type: decision` notes already in
+  the vault).
+- `install-close-command --print`.
+
+### Notes
+- Uses the existing `features.artifact_extraction` toggle; with it off,
+  capture behaves as in 0.2.0.
+
 ## [0.2.0] — 2026-06-04
 
 ### Added
