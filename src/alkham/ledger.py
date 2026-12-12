@@ -172,8 +172,61 @@ def write_brief(
     text = render_brief(records, project, flavor, generated_on=today())
     path = folder / f"{seg}-BRIEF.md"
     _write_if_changed(path, text)
+    if flavor.obsidian:
+        _write_if_changed(
+            folder / f"{seg}{BASE_SUFFIX}", decisions_base(folder, config)
+        )
     _link_from_moc(folder, seg, config)
     return path
+
+
+BASE_SUFFIX = "-decisions.base"
+
+
+def decisions_base(folder: Path, config: Config) -> str:
+    """An Obsidian Bases view (core plugin, Obsidian 1.9+) of the project's
+    decision and action notes: one table per question you come back with."""
+    rel = folder.relative_to(Path(config.output.base_path)).as_posix()
+    where = f'file.inFolder("{rel}")' if rel not in ("", ".") else "true"
+
+    def view(name: str, kind: str, statuses: list[str], order: list[str]) -> str:
+        allowed = " || ".join(f'status == "{s}"' for s in statuses)
+        cols = "".join(f"      - {c}\n" for c in order)
+        return (
+            f"  - type: table\n    name: {name}\n    filters:\n      and:\n"
+            f'        - type == "{kind}"\n        - {allowed}\n'
+            f"    order:\n{cols}"
+            "    sort:\n      - property: date\n        direction: DESC\n"
+        )
+
+    cols = ["file.name", "title", "status", "date", "source"]
+    return (
+        "# Written by alkham: a table view of this project's decisions.\n"
+        "# Open it in Obsidian (Bases core plugin). Safe to delete; alkham\n"
+        "# rewrites it when the brief changes.\n"
+        "filters:\n  and:\n"
+        f"    - {where}\n"
+        '    - type == "decision" || type == "action"\n'
+        "views:\n"
+        + view("Accepted", "decision", ["accepted"], cols)
+        + view("Proposed, not approved", "decision", ["proposed"], cols)
+        + view("Open items", "action", ["open"], cols)
+        + view(
+            "Changed or closed",
+            "decision",
+            ["superseded", "rejected"],
+            [*cols[:4], "superseded_by"],
+        )
+    )
+
+
+def recent_sessions(project: str, config: Config, limit: int = 3) -> list[str]:
+    """Stems of the project's newest session notes (names start with a date)."""
+    folder = project_dir(project, config) / "sessions"
+    if not folder.is_dir():
+        return []
+    stems = sorted((p.stem for p in folder.glob("*.md")), reverse=True)
+    return stems[:limit]
 
 
 def _link_from_moc(folder: Path, seg: str, config: Config) -> None:
@@ -184,15 +237,26 @@ def _link_from_moc(folder: Path, seg: str, config: Config) -> None:
         return
     text = moc.read_text(encoding="utf-8")
     stem = f"{seg}-BRIEF"
-    if stem in text:
+    table = f"{seg}{BASE_SUFFIX}"
+    wanted = [(stem, f"- ⭐ {get_flavor('obsidian').link(stem, 'Where things stand')}")]
+    if (folder / table).exists():
+        wanted.append(
+            (
+                table,
+                f"- 🗂 {get_flavor('obsidian').link(table, 'All decisions (table)')}",
+            )
+        )
+    missing = [line for key, line in wanted if key not in text]
+    if not missing:
         return
-    flavor = get_flavor(config.output.flavor)
     lines = text.splitlines()
-    # put the brief right under the MOC heading so it is the first link
+    # put them right under the MOC heading so the brief is the first link
     insert_at = 1
     while insert_at < len(lines) and not lines[insert_at].strip():
         insert_at += 1
-    lines.insert(insert_at, f"- ⭐ {flavor.link(stem, 'Where things stand')}")
+    while insert_at < len(lines) and lines[insert_at].startswith(("- ⭐", "- 🗂")):
+        insert_at += 1
+    lines[insert_at:insert_at] = missing
     moc.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
@@ -238,7 +302,8 @@ def scan_project(project: str, config: Config) -> LedgerUpdate:
     """Read ``alkham-records`` blocks from notes already in the project folder.
 
     Session notes are checked like live sessions (approvals must quote your
-    own messages). Any other note is treated as yours, so its statuses stand.
+    own approving words). Blocks pasted into any other note are picked up as
+    proposals and open items: they can never approve a decision.
     """
     folder = project_dir(project, config)
     total = LedgerUpdate(project=project)
@@ -258,8 +323,16 @@ def scan_project(project: str, config: Config) -> LedgerUpdate:
                 m.content for m in messages if m.role == "human"
             ]
         else:
+            # a reply pasted from another agent: its items are picked up, but
+            # an agent saying "accepted" is not you approving, so nothing in a
+            # pasted block can accept (or un-accept) a decision
             drafts, warnings = extract_blocks(text)
-            humans = None
+            humans = []
+            if any(str(d.get("status", "")).lower() == "accepted" for d in drafts):
+                warnings.append(
+                    "pasted blocks cannot approve decisions: approve it in a "
+                    "session, or set `status: accepted` in its note yourself"
+                )
         if not drafts and not warnings:
             continue
         when = str(frontmatter(text).get("date") or "")[:10] or today()

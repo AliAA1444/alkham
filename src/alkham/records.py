@@ -57,7 +57,7 @@ END_MARKER = "<!-- alkham:end — anything you write below this line is kept -->
 # approval values
 VERIFIED = "quote-verified"  # user's words found in their own message
 USER_NOTE = "user-note"  # came from a note in the vault, not a transcript
-UNVERIFIED = "unverified"  # asked for "accepted" but no matching quote
+UNVERIFIED = "unverified"  # asked for "accepted" but no approving quote
 
 
 # ── Text normalisation (Arabic + English) ───────────────────────────────────
@@ -185,19 +185,310 @@ def drafts_from_messages(
     return items, warnings
 
 
+def _eligible(text: str) -> bool:
+    # "/close" and other slash commands, and the expanded /close prompt itself
+    # (which embeds the brief), are not the user speaking
+    return not (is_noise(text) or FENCE_TAG in text or "<command-" in text)
+
+
 def quote_found(evidence: str, human_texts: Iterable[str]) -> bool:
     """True when ``evidence`` appears (normalised) inside a user message."""
     needle = normalize(evidence)
     if len(needle) < 2:
         return False
+    return any(_eligible(t) and needle in normalize(t) for t in human_texts)
+
+
+# ── Does the quoted sentence actually approve? (pure, deterministic) ────────
+#
+# Finding the user's words is not enough: "should we use Meilisearch?",
+# "لا تعتمدها" and "Meilisearch looks interesting" all contain words an agent
+# could quote. A quote approves only when the sentence it sits in (1) is not a
+# question, (2) contains an approval word, and (3) that word is not negated in
+# the same clause. Everything else stays ``proposed``.
+
+APPROVES = "approves"
+NOT_FOUND = "not-found"
+QUESTION = "question"
+NEGATED = "negated"
+NO_APPROVAL = "no-approval"
+
+_OK = "alkhamok"  # placeholder for idioms that look negative but mean "yes"
+_OK_IDIOMS = tuple(
+    normalize(p)
+    for p in (
+        "لا بأس",
+        "ما عندي مانع",
+        "ما عندنا مانع",
+        "ما فيه مانع",
+        "ما في مانع",
+        "مافي مانع",
+        "ما يخالف",
+        "ليش لا",
+        "لم لا",
+        "no problem",
+        "not a problem",
+        "no objection",
+        "no objections",
+        "why not",
+        "no worries",
+    )
+)
+_CUE_WORDS = frozenset(
+    normalize(w)
+    for w in (
+        # Arabic, Gulf and MSA (normalised forms; prefixes و/ف are dropped)
+        "تمام",
+        "اوكي",
+        "اوك",
+        "ماشي",
+        "خلنا",
+        "خلينا",
+        "خلاص",
+        "يلا",
+        "اكيد",
+        "زين",
+        "توكل",
+        "نمشي",
+        "امش",
+        "امشي",
+        "نعم",
+        "ايوه",
+        "ايه",
+        "صح",
+        "مضبوط",
+        "بالضبط",
+        "معتمد",
+        "معتمده",
+        "قرار",
+        "مقبول",
+        # English
+        "approve",
+        "approved",
+        "approves",
+        "approving",
+        "accept",
+        "accepted",
+        "agree",
+        "agreed",
+        "yes",
+        "yep",
+        "yeah",
+        "ok",
+        "okay",
+        "sure",
+        "lgtm",
+        "confirmed",
+        "confirm",
+        "decided",
+        "perfect",
+        "fine",
+        "ship",
+        _OK,
+    )
+)
+_CUE_STEMS = tuple(
+    normalize(w)
+    for w in (
+        "اعتمد",
+        "نعتمد",
+        "تعتمد",
+        "يعتمد",
+        "اعتماد",
+        "موافق",
+        "وافق",
+        "اوافق",
+        "نوافق",
+        "نفذ",
+        "طبق",
+        "ثبت",
+        "قرر",
+        "اختار",
+        "اختر",
+        "نختار",
+        "اعتمدو",
+    )
+)
+_CUE_PHRASES = tuple(
+    tuple(normalize(p).split())
+    for p in (
+        "go ahead",
+        "go with",
+        "going with",
+        "lets go",
+        "let s go",
+        "lets use",
+        "let s use",
+        "use it",
+        "do it",
+        "sounds good",
+        "works for me",
+        "ship it",
+        "makes sense",
+    )
+)
+_NEGATORS = frozenset(
+    normalize(w)
+    for w in (
+        "لا",
+        "ما",
+        "مو",
+        "مب",
+        "مش",
+        "ليس",
+        "ليست",
+        "لست",
+        "لسنا",
+        "لم",
+        "لن",
+        "بلاش",
+        "مافي",
+        "ماني",
+        "مانيب",
+        "بدون",
+        "ولا",
+        "وما",
+        "فلا",
+        "not",
+        "no",
+        "never",
+        "nope",
+        "without",
+        "nor",
+        "neither",
+        "cannot",
+        "hold",
+        "against",
+    )
+)
+_QUESTION_OPENERS = tuple(
+    tuple(normalize(p).split())
+    for p in (
+        "هل",
+        "وش رايك",
+        "ايش رايك",
+        "شرايك",
+        "شو رايك",
+        "ما رايك",
+        "ممكن",
+        "نقدر",
+        "تتوقع",
+        "تقترح",
+        "what if",
+        "should we",
+        "could we",
+        "shall we",
+        "can we",
+        "would it",
+        "how about",
+        "what about",
+        "do you think",
+        "maybe",
+        "perhaps",
+    )
+)
+_SENTENCE_END = re.compile(r"(?<=[.!?؟\n؛])")
+_CLAUSE_SPLIT = re.compile(r"[,،;:\-–—]")
+_NOT_CONTRACTION = re.compile(r"n['’]t\b", re.I)
+_WINDOW = 3  # a negator this many words before an approval word cancels it
+
+
+def _is_cue(words: list[str], i: int) -> int:
+    """Length of the approval cue starting at ``words[i]`` (0 if none)."""
+    for phrase in _CUE_PHRASES:
+        if tuple(words[i : i + len(phrase)]) == phrase:
+            return len(phrase)
+    word = words[i]
+    if len(word) > 3 and word[0] in "وف":
+        word = word[1:]
+    if word in _CUE_WORDS or any(word.startswith(s) for s in _CUE_STEMS):
+        return 1
+    return 0
+
+
+def _prepare(raw: str) -> str:
+    text = normalize(_NOT_CONTRACTION.sub(" not", raw))
+    for idiom in _OK_IDIOMS:
+        text = re.sub(rf"(?<!\S){re.escape(idiom)}(?!\S)", _OK, text)
+    return text
+
+
+def _clause_verdict(clause: str) -> str:
+    words = clause.split()
+    cues = []
+    i = 0
+    while i < len(words):
+        size = _is_cue(words, i)
+        if size:
+            cues.append(i)
+            i += size
+        else:
+            i += 1
+    if not cues:
+        return NO_APPROVAL
+    for start in cues:
+        before = words[max(0, start - _WINDOW) : start]
+        if not any(w in _NEGATORS for w in before):
+            return APPROVES
+    return NEGATED
+
+
+def _sentence_verdict(raw: str) -> str:
+    stripped = raw.strip()
+    head = _prepare(stripped).split()
+    if stripped.endswith(("?", "؟")) or any(
+        tuple(head[: len(q)]) == q for q in _QUESTION_OPENERS
+    ):
+        return QUESTION
+    verdicts = [
+        _clause_verdict(_prepare(c)) for c in _CLAUSE_SPLIT.split(raw) if c.strip()
+    ]
+    if APPROVES in verdicts:
+        return APPROVES
+    return NEGATED if NEGATED in verdicts else NO_APPROVAL
+
+
+def approval_verdict(evidence: str, human_texts: Iterable[str]) -> str:
+    """Whether ``evidence`` is the user approving something.
+
+    Returns ``approves`` only when the quote is in one of the user's own
+    messages and the sentence(s) holding it approve; otherwise ``not-found``,
+    ``question``, ``negated`` or ``no-approval``. The best verdict across
+    messages wins, so quoting a "yes" the user really said is enough.
+    """
+    needle = normalize(evidence)
+    if len(needle) < 2:
+        return NOT_FOUND
+    rank = [NOT_FOUND, NO_APPROVAL, QUESTION, NEGATED]
+    best = NOT_FOUND
     for text in human_texts:
-        if is_noise(text) or FENCE_TAG in text or "<command-" in text:
-            # "/close" and other slash commands, and the expanded /close prompt
-            # itself (which embeds the brief), are not the user approving
+        if not _eligible(text) or needle not in normalize(text):
             continue
-        if needle in normalize(text):
-            return True
-    return False
+        sentences = [s for s in _SENTENCE_END.split(text) if s.strip()]
+        # the shortest run of consecutive sentences that holds the whole quote
+        span: list[str] = []
+        for a in range(len(sentences)):
+            for b in range(a, len(sentences)):
+                if needle in normalize("".join(sentences[a : b + 1])):
+                    span = sentences[a : b + 1]
+                    break
+            if span:
+                break
+        verdicts = [_sentence_verdict(s) for s in span or [text]]
+        if APPROVES in verdicts and QUESTION not in verdicts:
+            return APPROVES
+        for v in verdicts:
+            if rank.index(v) > rank.index(best):
+                best = v
+    return best
+
+
+_WHY_NOT = {
+    NOT_FOUND: "its approval quote is not in your messages",
+    QUESTION: "your quoted words are a question, not an approval",
+    NEGATED: "your quoted words say no",
+    NO_APPROVAL: "your quoted words do not approve it",
+}
 
 
 # ── Applying drafts to the existing ledger (pure) ───────────────────────────
@@ -303,9 +594,14 @@ def apply_drafts(
             status = ""
         evidence = _str(draft.get("evidence"), 500)
         trusted = human_texts is None
-        verified = (
-            not trusted and bool(evidence) and quote_found(evidence, human_texts or [])
+        verdict = (
+            approval_verdict(evidence, human_texts or [])
+            if not trusted and evidence
+            else NOT_FOUND
         )
+        # accepting needs words that approve; un-accepting needs your words
+        verified = verdict == APPROVES
+        quoted = verdict != NOT_FOUND
         label = ref or _str(draft.get("title"), 60)
 
         target: Record | None = None
@@ -333,14 +629,18 @@ def apply_drafts(
         if target is not None:
             # changing what you settled (accepting, or un-accepting) needs your
             # own words; otherwise the existing status stands
-            touches_accepted = status == "accepted" or (
-                target.status == "accepted" and status not in ("", "accepted")
+            accepting = status == "accepted"
+            unaccepting = target.status == "accepted" and status not in (
+                "",
+                "accepted",
             )
-            if not trusted and touches_accepted and not verified and status:
+            blocked = (accepting and not verified) or (unaccepting and not quoted)
+            if not trusted and status and blocked:
                 if status != target.status:
+                    reason = _WHY_NOT[verdict if accepting else NOT_FOUND]
                     result.warnings.append(
                         f"{label!r} left as {target.status}: the change to "
-                        f"{status} has no approval quote from your messages"
+                        f"{status} is not confirmed ({reason})"
                     )
                 status = ""
             updated = _merge(target, draft, status, evidence, approval, source, when)
@@ -350,10 +650,7 @@ def apply_drafts(
 
         if approval == UNVERIFIED:
             status = "proposed"
-            result.warnings.append(
-                f"{label!r} kept as proposed: its approval quote is not in your "
-                "messages"
-            )
+            result.warnings.append(f"{label!r} kept as proposed: {_WHY_NOT[verdict]}")
         new_status = status or DEFAULT_STATUS[kind]
         record = Record(
             id=next_id(kind, ledger.values()),
@@ -515,8 +812,9 @@ def render_record(
         lines.append("> [!note] Proposed — not approved yet.")
     if record.approval == UNVERIFIED:
         lines.append(
-            "> [!caution] The session asked to mark this accepted, but your "
-            "approving words were not found in your messages, so it stays proposed."
+            "> [!caution] The session asked to mark this accepted, but no message "
+            "of yours approves it (a question, a 'no' or a suggestion does not "
+            "count), so it stays proposed."
         )
     if record.why:
         lines.append("## Why\n\n" + _neutral(record.why))

@@ -38,14 +38,14 @@ min_messages: 1
 CFG
 export ALKHAM_CONFIG="$DEMO/config.yaml"
 
-echo "== 1. Capture three sessions (each ends with /close's alkham-records block)"
-for s in s1-json-storage s2-move-to-sqlite s3-meilisearch-idea; do
+echo "== 1. Capture four sessions (each ends with /close's alkham-records block)"
+for s in s1-json-storage s2-move-to-sqlite s3-meilisearch-idea s4-redis-question; do
   alkham sync -t "$FIX/$s.jsonl"
 done
 
-echo; echo "== 2. What a new agent sees (alkham brief --compact, run from the project folder)"
+echo; echo "== 2. What a new agent session starts with (alkham resume, run from the project folder)"
 mkdir -p "$DEMO/code/souq-app"
-(cd "$DEMO/code/souq-app" && alkham brief --compact)
+(cd "$DEMO/code/souq-app" && alkham resume)
 
 echo; echo "== 3. Find the approved decision and why (Arabic query)"
 alkham recall "بحث نصي" --project souq-app
@@ -53,5 +53,16 @@ alkham recall "بحث نصي" --project souq-app
 echo; echo "== 4. The old decision note now points to its replacement"
 sed -n '/^# D-001/,/^## Why/p' "$PROJECT"/decisions/D-001-*.md
 
+echo; echo "== 5. Quoting the user's own \"don't approve it\" does not approve it"
+sed -n '/^# D-004/,/^## Why/p' "$PROJECT"/decisions/D-004-*.md
+
+echo; echo "== 6. The project MOC in Obsidian starts with the brief and the table view"
+sed -n '1,5p' "$PROJECT/souq-app-MOC.md"
+
+echo; echo "== 7. Outside any project the SessionStart hook stays silent"
+(cd "$DEMO" && alkham resume --hook && echo "(no output, exit 0)")
+
 echo; echo "Vault: $VAULT"
-[ "${KEEP:-}" = "1" ] && echo "Open it in Obsidian (Open folder as vault) and start at 10-Projects/souq-app/souq-app-BRIEF.md"
+if [ "${KEEP:-}" = "1" ]; then
+  echo "Open it in Obsidian (Open folder as vault) and start at 10-Projects/souq-app/souq-app-MOC.md"
+fi

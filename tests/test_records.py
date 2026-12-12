@@ -7,10 +7,16 @@ from pathlib import Path
 from alkham.flavors import get_flavor
 from alkham.models import Message
 from alkham.records import (
+    APPROVES,
+    NEGATED,
+    NO_APPROVAL,
+    NOT_FOUND,
+    QUESTION,
     UNVERIFIED,
     VERIFIED,
     Record,
     apply_drafts,
+    approval_verdict,
     drafts_from_messages,
     effective,
     extract_blocks,
@@ -261,3 +267,63 @@ def test_superseded_cannot_be_set_directly() -> None:
     )
     assert result.changes == []
     assert any("set by alkham" in w for w in result.warnings)
+
+
+# ── A quote must approve: questions, suggestions and "no" never count ────────
+
+APPROVING = [
+    ("خلنا على ملفات JSON حاليًا، اعتمدها", "خلنا على ملفات JSON حاليًا، اعتمدها."),
+    ("approved", "SQLite with FTS5. Approved."),
+    ("ok go with SQLite", "ok go with SQLite"),
+    ("موافق على SQLite", "موافق على SQLite"),
+    ("لا بأس، اعتمد SQLite", "لا بأس، اعتمد SQLite"),
+    ("ما عندي مانع ننتقل لـ SQLite", "ما عندي مانع ننتقل لـ SQLite"),
+    ("no, let's go with JSON", "no, let's go with JSON"),
+    ("لو سمحت اعتمد SQLite", "لو سمحت اعتمد SQLite"),
+]
+NOT_APPROVING = [
+    ("وش رايك نجرب Meilisearch", "وش رايك نجرب Meilisearch؟", QUESTION),
+    ("use Meilisearch", "should we use Meilisearch", QUESTION),
+    ("we go with redis", "Maybe we go with redis", QUESTION),
+    ("approve", "Can we approve Meilisearch?", QUESTION),
+    ("don't approve it", "Please don't approve it yet.", NEGATED),
+    ("تعتمدها", "لا تعتمدها الحين", NEGATED),
+    ("موافق على SQLite", "مو موافق على SQLite", NEGATED),
+    ("going with Meilisearch", "I'm not going with Meilisearch", NEGATED),
+    ("Meilisearch looks interesting", "Meilisearch looks interesting", NO_APPROVAL),
+    ("Meilisearch", "I never wrote this", NOT_FOUND),
+]
+
+
+def test_approving_quotes_are_accepted() -> None:
+    for evidence, said in APPROVING:
+        assert approval_verdict(evidence, [said]) == APPROVES, said
+
+
+def test_questions_suggestions_and_no_are_not_approvals() -> None:
+    for evidence, said, expected in NOT_APPROVING:
+        assert approval_verdict(evidence, [said]) == expected, said
+
+
+def test_quoting_a_question_keeps_the_decision_proposed() -> None:
+    drafts = [
+        {
+            "kind": "decision",
+            "title": "Use Meilisearch",
+            "status": "accepted",
+            "evidence": "should we use Meilisearch",
+        }
+    ]
+    result = _apply([], drafts, humans=["should we use Meilisearch?"])
+    record = result.changes[0].record
+    assert record.status == "proposed" and record.approval == UNVERIFIED
+    assert record.evidence == ""
+    assert any("question" in w for w in result.warnings)
+
+
+def test_quoting_a_no_cannot_accept_an_existing_proposal() -> None:
+    proposed = Record("D-001", "decision", "Use Meilisearch", "proposed", "demo")
+    drafts = [{"id": "D-001", "status": "accepted", "evidence": "approve it"}]
+    result = _apply([proposed], drafts, humans=["Don't approve it yet"])
+    assert result.changes == []
+    assert any("say no" in w for w in result.warnings)

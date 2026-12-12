@@ -7,8 +7,11 @@ default-first ``typer.Option`` style for reliable short-flag parsing on Py 3.9.
 
 from __future__ import annotations
 
+import json
+import shutil
+from datetime import datetime
 from pathlib import Path
-from typing import NoReturn, Optional
+from typing import Any, NoReturn, Optional
 
 import typer
 from rich.console import Console
@@ -26,6 +29,7 @@ from alkham.ledger import (
     load_records,
     project_dir,
     project_for_cwd,
+    recent_sessions,
     scan_project,
     write_brief,
 )
@@ -49,7 +53,7 @@ app = typer.Typer(
 _CLOSE_PROMPT = """\
 ---
 description: Record this session's decisions and open items for alkham
-allowed-tools: Bash(alkham brief:*)
+allowed-tools: Bash(alkham brief:*), Bash(alkham resume:*)
 ---
 # /close — record decisions for alkham
 
@@ -65,6 +69,8 @@ Rules:
 - `decision` = a choice about how the project works.
   - `accepted` ONLY if I approved it in this chat. Put my approving words,
     copied exactly, in `evidence`; without them alkham keeps it `proposed`.
+    A question ("should we…?"), a suggestion, "maybe" or a "no" is not an
+    approval, and alkham checks the sentence you quote.
   - `proposed` = suggested but not approved. `rejected` = I said no.
   - If an accepted decision replaces an older one, list the old id in
     `supersedes`.
@@ -87,6 +93,70 @@ Rules:
   status: open
 ```
 """
+
+
+SKILL_NAME = "alkham-memory"
+
+_SKILL = """\
+---
+name: alkham-memory
+description: "Project decision memory kept by alkham in Obsidian. Use it when \
+you start or resume work on a project, when the user asks what was decided, \
+approved or left open and why, before changing something an earlier decision \
+may cover, and when the session ends (/close)."
+allowed-tools: Bash(alkham resume:*), Bash(alkham brief:*), Bash(alkham recall:*)
+---
+# alkham decision memory
+
+alkham keeps, per project, one note per decision (D-001…) and per open item
+(A-001…) in the user's Obsidian vault, plus a short brief. Read that, not the
+whole vault.
+
+1. **Start or resume:** run `alkham resume` in the project folder. It prints
+   the accepted decisions, the proposals, the open items and the newest
+   session notes. Use `alkham resume -p <project>` if you are elsewhere.
+2. **Accepted** decisions are settled: follow them. **Proposed** ones are NOT
+   approved: never build on them or describe them as decided; ask first.
+   Superseded or rejected ones are history only.
+3. **Looking something up:** `alkham recall "<words>"` (Arabic or English, or
+   an id like `D-002`) shows the status, the reason and the source note. Only
+   quote a decision as approved if recall says `[accepted]`.
+4. **Ending:** the user runs `/close`; answer with the `alkham-records` block
+   it asks for. Do not mark anything accepted unless the user approved it in
+   this chat, and quote their approving words exactly.
+"""
+
+
+def _install_text(target: Path, text: str, what: str) -> None:
+    """Write ``text`` to ``target``, keeping a dated copy of a changed file."""
+    if target.exists():
+        old = target.read_text(encoding="utf-8")
+        if old == text:
+            console.print(f"[green]✓[/green] {what} already up to date: {target}")
+            return
+        backup = target.with_name(
+            f"{target.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        shutil.copy2(target, backup)
+        console.print(f"[yellow]![/yellow] Your previous {what} was kept at {backup}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    console.print(f"[green]✓[/green] Installed {what} -> {target}")
+
+
+HOOK_COMMAND = "alkham resume --hook"
+
+
+def add_session_start_hook(settings: dict[str, Any]) -> bool:
+    """Add alkham's SessionStart hook to Claude Code settings. False if present."""
+    hooks = settings.setdefault("hooks", {})
+    groups = hooks.setdefault("SessionStart", [])
+    for group in groups:
+        for hook in group.get("hooks", []) if isinstance(group, dict) else []:
+            if "alkham resume" in str(hook.get("command", "")):
+                return False
+    groups.append({"hooks": [{"type": "command", "command": HOOK_COMMAND}]})
+    return True
 
 
 def _fail(error: Exception) -> NoReturn:
@@ -220,9 +290,57 @@ def install_close_command(
         typer.echo(_CLOSE_PROMPT, nl=False)
         return
     target = Path.home() / ".claude" / "commands" / "close.md"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(_CLOSE_PROMPT, encoding="utf-8")
-    console.print(f"[green]✓[/green] Installed /close -> {target}")
+    _install_text(target, _CLOSE_PROMPT, "/close command")
+
+
+@app.command(name="install-skill")
+def install_skill(
+    print_only: bool = typer.Option(
+        False, "--print", help="Print the skill instead of installing it."
+    ),
+) -> None:
+    """Install the alkham-memory skill so Claude Code reads decisions itself."""
+    if print_only:
+        typer.echo(_SKILL, nl=False)
+        return
+    target = Path.home() / ".claude" / "skills" / SKILL_NAME / "SKILL.md"
+    _install_text(target, _SKILL, "alkham-memory skill")
+
+
+@app.command(name="install-hook")
+def install_hook(
+    here: bool = typer.Option(
+        False,
+        "--here",
+        help="Only this project (.claude/settings.local.json), not every project.",
+    ),
+    print_only: bool = typer.Option(
+        False, "--print", help="Print the settings change instead of writing it."
+    ),
+) -> None:
+    """Start every Claude Code session with `alkham resume` (SessionStart hook)."""
+    if print_only:
+        snippet: dict[str, Any] = {}
+        add_session_start_hook(snippet)
+        typer.echo(json.dumps(snippet, indent=2))
+        return
+    target = (
+        Path.cwd() / ".claude" / "settings.local.json"
+        if here
+        else Path.home() / ".claude" / "settings.json"
+    )
+    try:
+        settings = (
+            json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+        )
+    except json.JSONDecodeError as error:
+        _fail(AlkhamError(f"{target} is not valid JSON ({error}); left unchanged."))
+    if not isinstance(settings, dict):
+        _fail(AlkhamError(f"{target} is not a JSON object; left unchanged."))
+    if not add_session_start_hook(settings):
+        console.print(f"[green]✓[/green] Hook already set in {target}")
+        return
+    _install_text(target, json.dumps(settings, indent=2) + "\n", "Claude Code settings")
 
 
 @app.command()
@@ -294,6 +412,61 @@ def brief(
         history_limit=0 if compact else 10,
     )
     typer.echo(text, nl=False)
+
+
+@app.command()
+def resume(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Project name (default: current folder)."
+    ),
+    hook: bool = typer.Option(
+        False,
+        "--hook",
+        help="For a SessionStart hook: print nothing (and succeed) outside a "
+        "known project.",
+    ),
+) -> None:
+    """What a new session needs to pick a project up: settled, proposed, open,
+    and the newest session notes. Reads only this project's notes."""
+    try:
+        config = load_config()
+        name = _resolve_project(project, config)
+        records = load_records(name, config)
+        sessions = recent_sessions(name, config)
+    except AlkhamError as error:
+        if hook:
+            raise typer.Exit(0) from None
+        _fail(error)
+    if not records and not sessions:
+        if hook:
+            raise typer.Exit(0)
+        typer.echo(f"Nothing recorded for {name} yet.")
+        return
+    parts = []
+    if records:
+        parts.append(
+            render_brief(
+                records,
+                name,
+                get_flavor(config.output.flavor),
+                generated_on=today(),
+                history_limit=0,
+            ).rstrip()
+        )
+    else:
+        parts.append(f"# {name} — no decisions recorded yet")
+    if sessions:
+        folder = project_dir(name, config) / "sessions"
+        parts.append(
+            "## Newest session notes\n\n"
+            + "\n".join(f"- {folder / (stem + '.md')}" for stem in sessions)
+        )
+    parts.append(
+        "To look up a past decision and its reason: "
+        '`alkham recall "<words>"`. At the end of the session the user runs '
+        "`/close`."
+    )
+    typer.echo("\n\n".join(parts) + "\n", nl=False)
 
 
 @app.command()

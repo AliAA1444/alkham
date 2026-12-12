@@ -142,6 +142,9 @@ knowledge base instead of overwriting it.**
 | `alkham config [--edit]` | Show or edit the config |
 | `alkham moc --project NAME` | Rebuild a project's Map of Content |
 | `alkham install-close-command [--print]` | Install (or just show) the `/close` decision-recording prompt |
+| `alkham resume [-p NAME] [--hook]` | What a new agent session needs: accepted, proposed, open, newest session notes |
+| `alkham install-hook [--here] [--print]` | Run `alkham resume` at the start of every Claude Code session |
+| `alkham install-skill [--print]` | Install the `alkham-memory` Claude Code skill |
 | `alkham brief [-p NAME] [--compact] [--write]` | Where a project stands: accepted, proposed, open — for you or a new agent |
 | `alkham recall WORDS [-p NAME] [-s STATUS]` | Find decisions and open items (Arabic or English) |
 | `alkham records scan -p NAME` | Pick up decision blocks from notes already in the vault |

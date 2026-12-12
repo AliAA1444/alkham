@@ -91,7 +91,7 @@ def render_brief(
         for record in items:
             extra = ""
             if record.approval == "unverified":
-                extra = "asked to be accepted, approval not found"
+                extra = "asked to be accepted, your approval not confirmed"
             result.append(_line(record, flavor, extra))
         return result
 
